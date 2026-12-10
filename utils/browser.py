@@ -9,7 +9,8 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, cast
+from urllib.parse import urlsplit
 
 from utils.debug import debug_print, is_debug_enabled
 from utils.popups import dismiss_popups, setup_popup_guard
@@ -32,12 +33,20 @@ EMAIL_LOGIN_ENTRY_SELECTORS = (
 	'button:has(.semi-icon-mail):not(form.semi-form button)',
 )
 LOGIN_PAGE_READY_SELECTORS = (
+	'input[autocomplete="username"]',
+	'input[type="email"]',
 	'.semi-card button:has(.semi-icon-mail)',
 	'.semi-card',
 	'button:has(.semi-icon-mail)',
 )
 LOGIN_FORM_SELECTOR = 'form.semi-form'
-USERNAME_SELECTORS = ('#username', 'input[name="username"]', 'input[name="email"]', 'input[type="email"]')
+USERNAME_SELECTORS = (
+	'#username',
+	'input[name="username"]',
+	'input[name="email"]',
+	'input[type="email"]',
+	'input[autocomplete="username"]',
+)
 PASSWORD_SELECTORS = ('#password', 'input[name="password"]', 'input[type="password"]')  # nosec B105
 SUBMIT_SELECTORS = (
 	f'{LOGIN_FORM_SELECTOR} button[type="submit"]',
@@ -143,6 +152,7 @@ _OPEN_EMAIL_FORM_JS = """() => {
 class BrowserLoginResult:
 	cookies: dict[str, str]
 	api_user: str | None = None
+	token: str | None = None
 
 
 @dataclass(frozen=True)
@@ -225,14 +235,14 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 		from cloakbrowser import launch_persistent_context_async
 
 		settings.profile_dir.mkdir(parents=True, exist_ok=True)
-		return await launch_persistent_context_async(str(settings.profile_dir), **launch_kwargs)
+		return cast('BrowserContext', await launch_persistent_context_async(str(settings.profile_dir), **launch_kwargs))
 
 	from cloakbrowser import launch_async
 
 	context_kwargs = {'viewport': launch_kwargs.pop('viewport')}
 	browser = await launch_async(**launch_kwargs)
 	context = await browser.new_context(**context_kwargs)
-	return _EphemeralBrowserContext(context, browser)
+	return cast('BrowserContext', _EphemeralBrowserContext(context, browser))
 
 
 def get_screenshot_dir() -> Path:
@@ -295,7 +305,9 @@ async def wait_for_site_ready(page: Page, timeout_ms: int = WAF_READY_TIMEOUT_MS
 		print(f'[INFO] Dismissed {closed} popup dialog(s)')
 
 
-async def _wait_for_optional_load_state(page: Page, state: str, timeout_ms: int) -> bool:
+async def _wait_for_optional_load_state(
+	page: Page, state: Literal['load', 'domcontentloaded', 'networkidle'], timeout_ms: int
+) -> bool:
 	try:
 		await page.wait_for_load_state(state, timeout=timeout_ms)
 		return True
@@ -369,7 +381,7 @@ async def navigate_login_page(
 
 async def has_session_cookie(page: Page) -> bool:
 	cookies = await page.context.cookies()
-	return any(c.get('name') == SESSION_COOKIE_NAME and c.get('value') for c in cookies)
+	return any(c.get('name') in (SESSION_COOKIE_NAME, 'new_api_refresh') and c.get('value') for c in cookies)
 
 
 def _extract_user_profile(payload: object) -> dict | None:
@@ -394,9 +406,10 @@ async def _parse_user_self_response(response) -> dict | None:
 
 
 async def is_logged_in(page: Page) -> bool:
-	"""快速判断：是否在 /console，或仍停留在登录页。"""
+	"""路由仅作快速判断，最终仍用 /api/user/self 验证账户。"""
 	url = page.url.lower()
-	if CONSOLE_PATH in url:
+	path = urlsplit(url).path
+	if path in ('/profile', '/dashboard', '/dashboard/overview') or path.startswith('/console'):
 		return True
 	if '/login' in url or '/signin' in url or '/sign-in' in url:
 		return False
@@ -428,7 +441,7 @@ async def wait_for_logged_in(page: Page, timeout_ms: int = SESSION_WAIT_TIMEOUT_
 
 
 async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) -> dict | None:
-	"""跳转 /console 并拦截 /api/user/self，用浏览器会话确认登录用户。"""
+	"""跳转服务商的账户页面并拦截 /api/user/self，确认登录用户。"""
 	verify_timeout = min(timeout_ms, SESSION_WAIT_TIMEOUT_MS)
 	captured_profile: dict | None = None
 	verified = asyncio.Event()

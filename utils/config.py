@@ -25,6 +25,8 @@ class ProviderConfig:
 	waf_cookie_names: List[str] | None = None
 	use_proxy: bool = False
 	persist_profile: bool = False
+	refresh_path: str | None = None
+	console_path: str = '/console'
 
 	def __post_init__(self):
 		required_waf_cookies = set()
@@ -63,6 +65,8 @@ class ProviderConfig:
 			waf_cookie_names=data.get('waf_cookie_names', defaults.waf_cookie_names if defaults else None),
 			use_proxy=data.get('use_proxy', default_use_proxy),
 			persist_profile=data.get('persist_profile', default_persist_profile),
+			refresh_path=data.get('refresh_path', defaults.refresh_path if defaults else None),
+			console_path=data.get('console_path', defaults.console_path if defaults else '/console'),
 		)
 
 	def needs_waf_cookies(self) -> bool:
@@ -95,6 +99,8 @@ class AppConfig:
 				waf_cookie_names=['acw_tc', 'cdn_sec_tc', 'acw_sc__v2'],
 				use_proxy=False,
 				persist_profile=True,
+				refresh_path='/api/user/auth/refresh',
+				console_path='/profile',
 			),
 			'agentrouter': ProviderConfig(
 				name='agentrouter',
@@ -158,6 +164,7 @@ class AccountConfig:
 	name: str | None = None
 	email: str | None = None
 	password: str | None = None
+	auth_mode: str = 'auto'
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -173,6 +180,7 @@ class AccountConfig:
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
+			auth_mode=data.get('auth_mode', 'auto'),
 		)
 
 	def has_access_token(self) -> bool:
@@ -215,11 +223,28 @@ def load_accounts_config() -> list[AccountConfig] | None:
 
 			has_token = bool(account_dict.get('token'))
 			has_login = account_dict.get('email') and account_dict.get('password')
-
-			if 'api_user' not in account_dict and not (has_login or has_token):
-				print(
-					f'ERROR: Account {i + 1} missing required field (api_user) - only email+password or access token login can omit it'
+			auth_mode = account_dict.get('auth_mode', 'auto')
+			if auth_mode not in ('auto', 'refresh', 'session'):
+				print(f'ERROR: Account {i + 1} auth_mode must be auto, refresh, or session')
+				return None
+			cookie_data = account_dict.get('cookies')
+			has_refresh_cookie = (
+				isinstance(cookie_data, dict)
+				and bool(cookie_data.get('new_api_refresh'))
+				or isinstance(cookie_data, str)
+				and any(
+					part.strip().partition('=')[0] == 'new_api_refresh' and part.strip().partition('=')[2]
+					for part in cookie_data.split(';')
 				)
+			)
+			# 新版 AnyRouter 通过刷新 Cookie 换取 Bearer，不需要 New-Api-User。
+			can_refresh = has_refresh_cookie and (
+				auth_mode == 'refresh'
+				or (auth_mode == 'auto' and account_dict.get('provider', 'anyrouter') == 'anyrouter')
+			)
+
+			if not account_dict.get('api_user') and not (has_login or has_token or can_refresh):
+				print(f'ERROR: Account {i + 1} missing api_user for legacy session authentication')
 				return None
 
 			has_cookies = 'cookies' in account_dict and account_dict['cookies']

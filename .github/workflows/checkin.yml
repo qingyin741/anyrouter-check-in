@@ -1,4 +1,9 @@
 name: AnyRouter 自动签到
+permissions:
+  contents: read
+concurrency:
+  group: anyrouter-checkin
+  cancel-in-progress: false
 on:
   schedule:
     - cron: '0 */6 * * *'
@@ -72,13 +77,32 @@ jobs:
           balance-hash-${{ github.ref_name }}-
           balance-hash-
 
-    - name: 恢复浏览器 Profile 缓存
-      uses: actions/cache@v5
+    - name: 检查登录状态加密配置
+      id: state-config
+      env:
+        CHECKIN_STATE_KEY: ${{ secrets.CHECKIN_STATE_KEY }}
+      run: |
+        if [ -n "$CHECKIN_STATE_KEY" ]; then
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "未设置 CHECKIN_STATE_KEY，本次登录状态不会跨运行保存"
+        fi
+
+    - name: 恢复加密登录状态缓存
+      if: steps.state-config.outputs.enabled == 'true'
+      uses: actions/cache/restore@v5
       with:
-        path: .browser_profiles
-        key: browser-profiles-${{ runner.os }}-v1
+        path: .checkin-state.enc
+        key: login-state-v2-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
-          browser-profiles-${{ runner.os }}-
+          login-state-v2-${{ runner.os }}-${{ github.ref_name }}-
+
+    - name: 解密登录状态
+      id: state-restore
+      if: steps.state-config.outputs.enabled == 'true'
+      env:
+        CHECKIN_STATE_KEY: ${{ secrets.CHECKIN_STATE_KEY }}
+      run: uv run python scripts/session_state.py restore
 
     - name: 配置代理
       env:
@@ -92,6 +116,7 @@ jobs:
       run: bash scripts/setup_proxy.sh
 
     - name: 执行签到
+      id: checkin
       env:
         DEBUG_MODE: ${{ env.DEBUG_MODE }}
         CHECKIN_HEADLESS: false
@@ -118,6 +143,21 @@ jobs:
         BARK_SERVER: ${{ secrets.BARK_SERVER }}
       run: |
         xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
+
+    # 刷新成功后即使签到失败，也必须保存轮换后的 Cookie。
+    - name: 加密更新后的登录状态
+      id: state-save
+      if: always() && steps.state-restore.outcome == 'success' && steps.checkin.outcome != 'skipped'
+      env:
+        CHECKIN_STATE_KEY: ${{ secrets.CHECKIN_STATE_KEY }}
+      run: uv run python scripts/session_state.py save
+
+    - name: 保存加密登录状态缓存
+      if: always() && steps.state-save.outcome == 'success'
+      uses: actions/cache/save@v5
+      with:
+        path: .checkin-state.enc
+        key: login-state-v2-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
 
     - name: 上传调试截图
       if: always() && env.DEBUG_MODE == 'true'

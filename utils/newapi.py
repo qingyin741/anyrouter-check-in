@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -29,7 +30,7 @@ def _read_response(response: httpx.Response) -> tuple[dict | None, str]:
 	if status == 401:
 		return None, 'HTTP 401: 登录凭据无效或已过期'
 	if status == 403:
-		return None, 'HTTP 403: 签到接口拒绝访问，请检查访问令牌的钱包权限'
+		return None, 'HTTP 403: 签到接口拒绝访问，请检查登录状态、账号权限或站点验证要求'
 	if status == 404:
 		return None, 'HTTP 404: 站点未提供此 New API 签到接口'
 	if status != 200:
@@ -54,9 +55,17 @@ def _read_response(response: httpx.Response) -> tuple[dict | None, str]:
 	return payload, ''
 
 
+def _status_url(url: str, month: date | None = None) -> str:
+	"""Build the same month-scoped status URL used by the dashboard."""
+	parsed = urlsplit(url)
+	query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+	query.setdefault('month', (month or date.today()).strftime('%Y-%m'))
+	return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment))
+
+
 def _read_status(client: httpx.Client, url: str, headers: dict) -> tuple[bool | None, str]:
 	try:
-		response = client.get(url, headers=headers)
+		response = client.get(_status_url(url), headers=headers)
 	except httpx.RequestError as error:
 		return None, f'无法查询签到状态 ({type(error).__name__})'
 	payload, reason = _read_response(response)

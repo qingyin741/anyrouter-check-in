@@ -10,6 +10,8 @@ coverage.xml
 htmlcov
 balance_hash.txt
 .browser_profiles
+.auth_state
+.checkin-state.enc
 checkin_screenshots
 
 .DS_Store

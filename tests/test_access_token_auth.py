@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sys
+from datetime import date
 from pathlib import Path
 
 import httpx
@@ -11,6 +12,7 @@ sys.path.insert(0, str(project_root))
 
 import checkin
 from utils.config import AccountConfig, AppConfig, ProviderConfig, load_accounts_config
+from utils.newapi import _status_url
 
 
 def test_builtin_anyrouter_uses_checkin_endpoint(monkeypatch):
@@ -19,6 +21,15 @@ def test_builtin_anyrouter_uses_checkin_endpoint(monkeypatch):
 	config = AppConfig.load_from_env()
 
 	assert config.providers['anyrouter'].sign_in_path == '/api/user/checkin'
+
+
+def test_new_api_status_request_is_scoped_to_current_month():
+	assert _status_url('https://anyrouter.top/api/user/checkin', date(2026, 12, 10)) == (
+		'https://anyrouter.top/api/user/checkin?month=2026-12'
+	)
+	assert _status_url('https://anyrouter.top/api/user/checkin?month=2026-11') == (
+		'https://anyrouter.top/api/user/checkin?month=2026-11'
+	)
 
 
 def test_access_token_account_does_not_require_api_user(monkeypatch):

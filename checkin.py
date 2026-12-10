@@ -8,7 +8,9 @@ import hashlib
 import json
 import os
 import sys
+from contextlib import ExitStack
 from datetime import datetime
+from urllib.parse import urlsplit
 
 if hasattr(sys.stdout, 'reconfigure'):
 	sys.stdout.reconfigure(line_buffering=True)
@@ -19,6 +21,7 @@ import httpx
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
+from utils.auth import AuthenticationError, install_cookies, refresh_access_token, refresh_cookie_state
 from utils.browser import (
 	BrowserLoginResult,
 	has_session_cookie,
@@ -147,7 +150,7 @@ async def login_with_credentials(
 	email: str,
 	password: str,
 ) -> BrowserLoginResult | None:
-	"""使用邮箱密码通过浏览器登录，返回 cookies 与拦截到的 api user id。"""
+	"""使用浏览器登录，返回 cookies、用户标识与网页获取的短期 Bearer。"""
 	print(f'[PROCESSING] {account_name}: Logging in with email/password...')
 
 	login_url = f'{provider_config.domain}{provider_config.login_path}'
@@ -176,8 +179,37 @@ async def login_with_credentials(
 		return None
 
 	page = None
+	access_token: str | None = None
+
+	async def capture_auth_response(response):
+		nonlocal access_token
+		parsed = urlsplit(response.url)
+		if (parsed.scheme, parsed.netloc) != (
+			urlsplit(provider_config.domain).scheme,
+			urlsplit(provider_config.domain).netloc,
+		):
+			return
+		if response.status != 200 or not (
+			parsed.path.startswith('/api/user/auth/') or parsed.path == '/api/user/login'
+		):
+			return
+		try:
+			payload = await response.json()
+			data = payload.get('data') if isinstance(payload, dict) else None
+			token = data.get('access_token') if isinstance(data, dict) else None
+			if (
+				payload.get('success') is True
+				and isinstance(token, str)
+				and token
+				and not any(c.isspace() for c in token)
+			):
+				access_token = token
+		except Exception:  # nosec B110
+			return
+
 	try:
 		page = await context.new_page()
+		page.on('response', capture_auth_response)
 		await prepare_browser_page(page)
 		await navigate_login_page(
 			page,
@@ -202,7 +234,7 @@ async def login_with_credentials(
 		else:
 			print(f'[INFO] {account_name}: Browser profile already logged in')
 
-		console_url = f'{provider_config.domain}/console'
+		console_url = f'{provider_config.domain}{provider_config.console_path}'
 		user_profile = await verify_browser_login(page, console_url, timeout_ms)
 		if not user_profile:
 			cookies = await context.cookies()
@@ -216,7 +248,7 @@ async def login_with_credentials(
 
 		cookies = await context.cookies()
 		all_cookies = {
-			cookie.get('name'): cookie.get('value') for cookie in cookies if cookie.get('name') and cookie.get('value')
+			cookie['name']: cookie['value'] for cookie in cookies if cookie.get('name') and cookie.get('value')
 		}
 		api_user = str(user_profile['id']) if user_profile.get('id') is not None else None
 
@@ -225,7 +257,7 @@ async def login_with_credentials(
 			success_msg += f', api_user={api_user}'
 		print(success_msg)
 		await context.close()
-		return BrowserLoginResult(cookies=all_cookies, api_user=api_user)
+		return BrowserLoginResult(cookies=all_cookies, api_user=api_user, token=access_token)
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error during login: {e}')
@@ -233,6 +265,9 @@ async def login_with_credentials(
 			await save_login_screenshot(page, provider_name, account_name, 'login-error')
 		await context.close()
 		return None
+	finally:
+		if page is not None:
+			page.remove_listener('response', capture_auth_response)
 
 
 def get_user_info(client, headers, user_info_url: str):
@@ -261,7 +296,9 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	"""准备请求所需的 cookies（可能包含 WAF cookies）"""
 	waf_cookies = {}
 
-	if provider_config.needs_waf_cookies():
+	if provider_config.needs_waf_cookies() and not all(
+		name in user_cookies for name in provider_config.waf_cookie_names
+	):
 		login_url = f'{provider_config.domain}{provider_config.login_path}'
 		waf_cookies = await get_waf_cookies_with_browser(
 			account_name,
@@ -275,7 +312,7 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	else:
 		print(f'[INFO] {account_name}: Bypass WAF not required, using user cookies directly')
 
-	return {**waf_cookies, **user_cookies}
+	return {**user_cookies, **waf_cookies}
 
 
 def execute_check_in(client, account_name: str, provider_config, headers: dict):
@@ -314,7 +351,7 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	else:
 		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
 		if response.status_code == 401:
-			print('HINT: 访问令牌无效或已过期，请在站点「设置 -> 访问令牌」重新生成（需 wallet:write 权限）')
+			print('HINT: 登录凭据失效，请重新登录并更新相应的 Cookie 或访问令牌')
 		elif response.status_code == 404:
 			print(f'HINT: 签到端点 {sign_in_url} 不存在，站点可能已更改 API 路径（新版 new-api 为 /api/user/checkin）')
 		return False
@@ -367,9 +404,10 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 访问令牌优先（不依赖浏览器会话，不受 session 过期影响）
+	# 显式 token 优先；其有效期由服务端决定。
 	all_cookies: dict | None = None
 	resolved_api_user: str | None = None
+	resolved_token = account.token
 	auth_method = None
 	if account.has_access_token():
 		print(f'[INFO] {account_name}: Attempting access token login (priority)...')
@@ -377,13 +415,15 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		# ESA/Tengine WAF 对无 WAF cookie 的请求一律返回 200 HTML 拦截页（x-tengine-error:
 		# denied by http_custom），与是否携带 Authorization 无关，因此 PAT 路径同样必须先过
 		# WAF（prepare_cookies 内部按 needs_waf_cookies 决定是否启动浏览器）。
-		waf_cookies = await prepare_cookies(account_name, provider_config, {})
+		waf_cookies = await prepare_cookies(account_name, provider_config, parse_cookies(account.cookies))
 		if waf_cookies is None:
 			return False, None, None
 		all_cookies = waf_cookies
 	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
-		assert account.email is not None and account.password is not None
+		if account.email is None or account.password is None:
+			print(f'[FAILED] {account_name}: Email/password configuration is incomplete')
+			return False, None, None
 		login_result = await login_with_credentials(
 			account_name,
 			provider_config,
@@ -394,6 +434,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if login_result:
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
+			resolved_token = login_result.token
 			auth_method = 'email/password'
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
@@ -404,7 +445,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			print(f'[FAILED] {account_name}: Invalid configuration format')
 			return False, None, None
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
-		auth_method = 'session cookies'
+		auth_method = 'login cookies'
 
 	# An empty cookie jar is valid for token-only accounts; None means preparation failed.
 	if all_cookies is None or (not all_cookies and not account.has_access_token()):
@@ -419,7 +460,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		provider_config,
 		api_user_override=resolved_api_user,
 		use_proxy=provider_config.use_proxy,
-		token=account.token,
+		token=resolved_token,
 	)
 
 
@@ -435,7 +476,7 @@ def run_check_in_requests(
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
 	try:
-		client_kwargs: dict = {'http2': True, 'timeout': 30.0}
+		client_kwargs: dict = {'http2': True, 'timeout': 30.0, 'follow_redirects': False}
 		proxy_url = get_proxy_server(use_proxy=use_proxy)
 		if proxy_url:
 			client_kwargs['proxy'] = proxy_url
@@ -446,8 +487,9 @@ def run_check_in_requests(
 		elif use_proxy:
 			print(f'[WARN] {account_name}: Provider requires proxy but CHECKIN_PROXY_URL is not set')
 
-		with httpx.Client(**client_kwargs) as client:
-			client.cookies.update(all_cookies)
+		with ExitStack() as stack:
+			client = stack.enter_context(httpx.Client(**client_kwargs))
+			install_cookies(client, all_cookies, provider_config.domain)
 
 			is_new_api = provider_config.sign_in_path == NEW_API_CHECKIN_PATH
 			provider_domain = provider_config.domain.rstrip('/') if is_new_api else provider_config.domain
@@ -467,6 +509,28 @@ def run_check_in_requests(
 				headers = {'Accept': 'application/json'}
 
 			api_user = api_user_override or account.api_user
+			use_refresh = (
+				not token
+				and account.auth_mode != 'session'
+				and (
+					account.auth_mode == 'refresh'
+					or (provider_config.refresh_path and ('new_api_refresh' in all_cookies or not api_user))
+				)
+			)
+			if use_refresh:
+				if not provider_config.refresh_path:
+					raise AuthenticationError('服务商未配置 refresh_path')
+				# 浏览器密码登录通常已捕获 Bearer；这里服务于手动导入的刷新 Cookie。
+				if account.has_login_credentials():
+					raise AuthenticationError('浏览器未捕获新版访问令牌，请重新登录或检查认证接口')
+				if 'new_api_refresh' not in all_cookies:
+					raise AuthenticationError('缺少 new_api_refresh；new_api_has_session 只是登录标记，不能用于认证')
+				save_state = stack.enter_context(
+					refresh_cookie_state(client, provider_domain, parse_cookies(account.cookies))
+				)
+				token = refresh_access_token(client, provider_domain + provider_config.refresh_path)
+				save_state()  # 刷新 Cookie 会轮换，签到前必须先持久化。
+				print(f'[AUTH] {account_name}: Refreshed browser access token')
 			if api_user and not (is_new_api and token):
 				headers[provider_config.api_user_key] = api_user
 			if token:
@@ -505,6 +569,9 @@ def run_check_in_requests(
 			print(f'[FAILED] {account_name}: Auto check-in failed - {error}')
 			return False, user_info_before, user_info_after
 
+	except AuthenticationError as e:
+		print(f'[FAILED] {account_name}: {e}')
+		return False, None, None
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error occurred during check-in process - {str(e)[:50]}...')
 		return False, None, None
